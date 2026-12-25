@@ -4,7 +4,8 @@
 **Project Title:** ForgePulse — Autonomous Self-Healing Microservice Mesh & AI SRE Agent Swarm  
 **Tagline:** An AI-powered SRE agent swarm that detects simulated microservice failures, diagnoses root causes, proposes safe remediation and recovers through human-approved actions.  
 **GitHub Repository:** https://github.com/pratyushwakde24-source/ForgePulse  
-**Live Deployment URL:** *(Pending deployment approval — will be added after Render deployment is verified)*  
+**Live Deployment URL:** https://forgepulse.onrender.com *(Render Free Web Service, commit `43c1ed2`, `aiMode: "gemini"`, `authEnabled: true`, verified live E2E including `inc-cache-stampede-r9ir-1`)*  
+**Production Screenshots:** `screenshots/production/` (6 genuine captures from `https://forgepulse.onrender.com`)  
 **Demo Video URL:** *(Pending recording — see `FORGEPULSE_VIDEO_SCRIPT.md`)*
 
 ---

@@ -1,5 +1,10 @@
 # ForgePulse — Production Deployment Guide (Render)
 
+**Live Production URL:** https://forgepulse.onrender.com  
+**Render Service:** `forgepulse` (`srv-dcnb7ucipgvc73bv79og`, Blueprint `ForgePulse`, Free plan)  
+**Deployed Commit:** `43c1ed2` (`fix: bundle server.ts to server.js for Node 22.14 Render runtime`)  
+**Verified Production E2E (Dec 25, 2026):** Authenticated `Cache Stampede` (`inc-cache-stampede-r9ir-1`) passed end-to-end — `8/8 healthy`, 0 console errors, 18/18 HTTP `200`, `localStorage` empty, `Remediation` live Gemini (`gemini-3.1-flash-lite`, `1590ms`), `Diagnostician` demonstrated graceful `TEMPLATE FALLBACK` under timeout, `Approve & Deploy` → recovery (`MTTR 1m 08s`), live Gemini `Post-Mortem` (`source: gemini`) with Markdown export, `Reset mesh`, and `390×844` mobile check (zero horizontal overflow). Screenshots saved in `screenshots/production/`.
+
 ## Deployment Architecture
 
 ForgePulse deploys as a **single Node.js web service** (`server.ts`):

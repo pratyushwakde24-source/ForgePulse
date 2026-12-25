@@ -1,6 +1,7 @@
 # ForgePulse — Autonomous Self-Healing Microservice Mesh & AI SRE Agent Swarm
 
 ![Status](https://img.shields.io/badge/Mode-Mock%20%2F%20Live%20Gemini-22D3EE)
+![Live](https://img.shields.io/badge/Live-forgepulse.onrender.com-10B981)
 ![Tests](https://img.shields.io/badge/Tests-Vitest%2021%2F21-10B981)
 ![Stack](https://img.shields.io/badge/Stack-React%2019%20%7C%20Express%20%7C%20TypeScript-8B5CF6)
 
