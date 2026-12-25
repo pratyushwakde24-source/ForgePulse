@@ -1,0 +1,6 @@
+{
+  "name": "ForgePulse",
+  "description": "Autonomous self-healing microservice mesh and AI SRE agent swarm with deterministic chaos simulation, live topology canvas, risk-scored remediation diffs, canary validation, and automated post-mortems.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
