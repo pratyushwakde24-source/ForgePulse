@@ -12,7 +12,7 @@ services:
     region: oregon
     branch: main
     buildCommand: npm ci && npm run build
-    startCommand: node server.ts
+    startCommand: node server.js
     healthCheckPath: /api/health
     autoDeploy: false
     envVars:
