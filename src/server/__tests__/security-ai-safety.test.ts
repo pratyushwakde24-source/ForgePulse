@@ -5,6 +5,7 @@ import {
   adviseRemediation,
   analyzeRootCause,
   getGeminiTimeoutMs,
+  isRetryableGeminiError,
   setGeminiClientOverride,
 } from '../ai.ts';
 import { AgentSwarmOrchestrator } from '../agents/swarm.ts';
@@ -179,6 +180,90 @@ describe('Gemini AI reliability & structured output', () => {
     const result = await analyzeRootCause({ scenarioId: 'retry-storm', zScore: 4.9 });
     expect(result.source).toBe('template');
     expect(result.suspectedService).toBe('auth-service');
+  });
+
+  it('classifies transient vs permanent/timeout Gemini errors accurately', () => {
+    expect(isRetryableGeminiError(new Error('503 UNAVAILABLE'))).toBe(true);
+    expect(isRetryableGeminiError(new Error('429 RESOURCE_EXHAUSTED'))).toBe(true);
+    expect(isRetryableGeminiError(new Error('fetch failed'))).toBe(true);
+    expect(isRetryableGeminiError(new Error('Gemini request timed out'))).toBe(false);
+    expect(isRetryableGeminiError(new Error('401 API_KEY_INVALID'))).toBe(false);
+    expect(isRetryableGeminiError(new Error('403 PERMISSION_DENIED'))).toBe(false);
+    expect(isRetryableGeminiError(new Error('404 NOT_FOUND'))).toBe(false);
+  });
+
+  it('fails fast on timeout (single attempt) and permanent 401 errors', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    process.env.GEMINI_TIMEOUT_MS = '60';
+    let timeoutCalls = 0;
+    setGeminiClientOverride({
+      generateText: async ({ signal }) => {
+        timeoutCalls += 1;
+        return new Promise<string>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('Gemini request timed out')));
+        });
+      },
+    });
+    const rTimeout = await analyzeRootCause({ scenarioId: 'cache-stampede', zScore: 5.0 });
+    expect(rTimeout.source).toBe('template');
+    expect(timeoutCalls).toBe(1);
+
+    process.env.GEMINI_TIMEOUT_MS = '5000';
+    let authCalls = 0;
+    setGeminiClientOverride({
+      generateText: async () => {
+        authCalls += 1;
+        throw new Error('401 API_KEY_INVALID');
+      },
+    });
+    const rAuth = await analyzeRootCause({ scenarioId: 'cache-stampede', zScore: 5.0 });
+    expect(rAuth.source).toBe('template');
+    expect(authCalls).toBe(1);
+  });
+
+  it('retries once on transient 503 UNAVAILABLE and succeeds on attempt 2', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let calls = 0;
+    setGeminiClientOverride({
+      generateText: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error('503 UNAVAILABLE');
+        return JSON.stringify({
+          summary: 'Redis 64Mi memory limit caused OOM evictions and postgres pool exhaustion.',
+          suspectedService: 'redis-cache',
+          confidence: 96,
+          reasoningSteps: [
+            'redis-cache memory spiked before postgres-primary connections saturated.',
+            'Upstream gateway latency followed the dependency graph.',
+          ],
+          recommendedCheck: 'Inspect infra/k8s/redis-deployment.yaml.',
+        });
+      },
+    });
+    const result = await analyzeRootCause({ scenarioId: 'cache-stampede', zScore: 5.4 });
+    expect(calls).toBe(2);
+    expect(result.source).toBe('gemini');
+    expect(result.model).toBeDefined();
+    expect(typeof result.durationMs).toBe('number');
+  });
+
+  it('respects external AbortSignal cancellation without calling Gemini', async () => {
+    const controller = new AbortController();
+    controller.abort(new Error('Cancelled'));
+    let calls = 0;
+    setGeminiClientOverride({
+      generateText: async () => {
+        calls += 1;
+        return '{}';
+      },
+    });
+    const result = await analyzeRootCause({
+      scenarioId: 'cache-stampede',
+      zScore: 5.0,
+      signal: controller.signal,
+    });
+    expect(calls).toBe(0);
+    expect(result.source).toBe('template');
   });
 });
 

@@ -29,7 +29,7 @@ ForgePulse layers a **5-agent AI SRE swarm** over a deterministic **8-service si
 - **Frontend:** React 19, Vite 8 (code-split vendor chunks, lazy-loaded routes), TypeScript, Tailwind CSS v4, `@xyflow/react` topology canvas, Recharts telemetry charts, Framer Motion, zero-CDN syntax-highlighted diff viewer.
 - **Backend:** Express 4 single-process server with an authoritative 500ms simulation loop (`mulberry32` PRNG), SSE streaming (`/api/mesh/stream`, `/api/agent/stream`, `/api/incident/:id/stream`), atomic JSON persistence (`data/forgepulse-db.json`), and optional `HttpOnly; SameSite=Strict` session authentication.
 - **AI & Safety:** `@google/genai` (`models.generateContent` with native `responseMimeType: 'application/json'` and `abortSignal` timeouts), Zod schema validation, path allowlist, static forbidden-pattern scanner, and secret-redacted logging.
-- **Testing:** Vitest suite (**21/21 passing**) covering determinism, all 4 chaos scenarios, dependency propagation, patch safety, Gemini timeout/invalid-JSON fallback, auth, rate limiting, and post-mortem generation.
+- **Testing:** Vitest suite (**25/25 passing**) covering determinism, all 4 chaos scenarios, dependency propagation, patch safety, Gemini retry/timeout/401/503/cancellation/invalid-JSON fallback, auth, rate limiting, and post-mortem generation.
 
 ## 5. Five Specialized SRE Agents
 1. **Observer (`DETERMINISTIC ENGINE`):** Monitors rolling Welford z-scores across services and opens incidents on breaches.

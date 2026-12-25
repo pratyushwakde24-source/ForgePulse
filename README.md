@@ -2,7 +2,7 @@
 
 ![Status](https://img.shields.io/badge/Mode-Mock%20%2F%20Live%20Gemini-22D3EE)
 ![Live](https://img.shields.io/badge/Live-forgepulse.onrender.com-10B981)
-![Tests](https://img.shields.io/badge/Tests-Vitest%2021%2F21-10B981)
+![Tests](https://img.shields.io/badge/Tests-Vitest%2025%2F25-10B981)
 ![Stack](https://img.shields.io/badge/Stack-React%2019%20%7C%20Express%20%7C%20TypeScript-8B5CF6)
 
 It is 2 AM. PagerDuty fires. A bad commit is degrading the payments pipeline, and every minute costs $5,000. **ForgePulse** is an autonomous AI SRE swarm layered over a simulated 8-service microservice mesh: it streams live topology telemetry, detects statistical anomalies in seconds, isolates root-cause hypotheses, runs static patch safety validation and shadow canary checks, presents a risk-scored diff for human approval, rolls out or rolls back the fix, and archives a downloadable Markdown post-mortem.

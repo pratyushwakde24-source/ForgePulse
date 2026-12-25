@@ -44,7 +44,7 @@ Environment: **Node.js `v26.15.0` / npm `11.21.3` / Windows**.
 | :--- | :--- | :---: | :--- |
 | Dependency Install | `npm install` (no flags) | **PASS** | `up to date, audited 254 packages`, **0 vulnerabilities**. |
 | TypeScript Lint | `npm run lint` (`tsc --noEmit`) | **PASS** | Exit code `0`. |
-| Automated Tests | `npm test` (`vitest run`) | **PASS** | **21/21 passed** (`forgepulse.test.ts` 7/7, `security-ai-safety.test.ts` 14/14) in 1.43s. |
+| Automated Tests | `npm test` (`vitest run`) | **PASS** | **25/25 passed** (`forgepulse.test.ts` 7/7, `security-ai-safety.test.ts` 18/18). |
 | Production Build | `npm run build` (`vite build`) | **PASS** | Exit code `0`, `✓ built in 526ms`. *(Non-blocking chunk size warning: `1,098.04 kB`.)* |
 | Live Gemini API | `analyzeRootCause` / `adviseRemediation` (`gemini-3.1-flash-lite`) | **PASS** | `1,340ms` and `1,494ms`, both `source: "gemini"`, passed Zod schemas. |
 | Fallback Verification | `gemini-helium` `503 UNAVAILABLE` + unit timeout test | **PASS** | Redacted error logged cleanly; returned `source: "template"` with zero crashes. |

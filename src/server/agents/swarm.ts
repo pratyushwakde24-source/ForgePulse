@@ -665,7 +665,7 @@ export class AgentSwarmOrchestrator {
     incident.resolvedAt = new Date().toISOString();
     incident.mttrSeconds = elapsedSec;
     incident.revenueAtRiskUsd = revenueAtRiskUsd;
-    incident.postMortemAvailable = true;
+    incident.postMortemAvailable = false;
 
     this.engine.markResolved();
     this.engine.setCanary(null);
@@ -703,6 +703,9 @@ export class AgentSwarmOrchestrator {
       },
     };
     store.savePostMortem(pmRecord);
+    incident.postMortemAvailable = true;
+    this.engine.setActiveIncident(incident);
+    store.upsertIncident(incident);
 
     const m = Math.floor(elapsedSec / 60);
     const s = elapsedSec % 60;

@@ -240,16 +240,55 @@ ${f.preventativeActions.map((a, i) => `${i + 1}. [ ] ${a}`).join('\n')}
   }
 }
 
+/**
+ * Classifies Gemini errors so we retry ONLY transient server/rate-limit errors,
+ * and fail fast on timeouts, aborts, auth errors (401/403), invalid requests (400), or 404.
+ */
+export function isRetryableGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+  if (/abort|timed out|timeout/i.test(msg)) return false;
+  if (/\b(400|401|403|404)\b|API_KEY_INVALID|PERMISSION_DENIED|INVALID_ARGUMENT|NOT_FOUND/i.test(msg)) {
+    return false;
+  }
+  if (/\b(429|500|502|503|504)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|ECONNRESET|fetch failed/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+function jitterBackoffMs(attempt: number): number {
+  const base = 220 * 2 ** attempt;
+  return base + Math.floor(Math.random() * 140);
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, ms);
+    if (signal) {
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(t);
+          resolve();
+        },
+        { once: true },
+      );
+    }
+  });
+}
+
 async function callGeminiWithTimeout(
   prompt: string,
   systemInstruction: string,
   externalSignal?: AbortSignal,
   expectJson = false,
+  budgetMs?: number,
 ): Promise<string | null> {
   if (externalSignal?.aborted) return null;
 
   const model = getGeminiModel();
-  const timeoutMs = getGeminiTimeoutMs();
+  const timeoutMs = Math.max(50, budgetMs ?? getGeminiTimeoutMs());
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(new Error('Gemini request timed out')), timeoutMs);
 
@@ -332,11 +371,14 @@ Observed symptom: ${f.descriptor.symptom}
 
 ${buildTelemetryContext(ctx)}`;
 
+  const deadline = Date.now() + getGeminiTimeoutMs();
   for (let attempt = 0; attempt < 2; attempt++) {
     if (ctx.signal?.aborted) return fallback;
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 50) break;
     try {
       const startedAt = Date.now();
-      const raw = await callGeminiWithTimeout(prompt, systemInstruction, ctx.signal, true);
+      const raw = await callGeminiWithTimeout(prompt, systemInstruction, ctx.signal, true, remainingMs);
       if (!raw) continue;
       const jsonObj = extractJsonObject(raw);
       const parsed = DiagnosisOutputSchema.safeParse(jsonObj);
@@ -352,6 +394,8 @@ ${buildTelemetryContext(ctx)}`;
     } catch (err) {
       if (ctx.signal?.aborted) return fallback;
       console.warn(`[ai] diagnostician Gemini call failed (attempt ${attempt + 1}): ${safeErrorSummary(err)}`);
+      if (!isRetryableGeminiError(err)) break;
+      await sleepWithAbort(Math.min(jitterBackoffMs(attempt), Math.max(0, deadline - Date.now())), ctx.signal);
     }
   }
 
@@ -394,11 +438,14 @@ ${ctx.patchDiff}
 
 ${buildTelemetryContext(ctx)}`;
 
+  const deadline = Date.now() + getGeminiTimeoutMs();
   for (let attempt = 0; attempt < 2; attempt++) {
     if (ctx.signal?.aborted) return fallback;
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 50) break;
     try {
       const startedAt = Date.now();
-      const raw = await callGeminiWithTimeout(prompt, systemInstruction, ctx.signal, true);
+      const raw = await callGeminiWithTimeout(prompt, systemInstruction, ctx.signal, true, remainingMs);
       if (!raw) continue;
       const jsonObj = extractJsonObject(raw);
       const parsed = RemediationAdviceSchema.safeParse(jsonObj);
@@ -414,6 +461,8 @@ ${buildTelemetryContext(ctx)}`;
     } catch (err) {
       if (ctx.signal?.aborted) return fallback;
       console.warn(`[ai] remediation Gemini call failed (attempt ${attempt + 1}): ${safeErrorSummary(err)}`);
+      if (!isRetryableGeminiError(err)) break;
+      await sleepWithAbort(Math.min(jitterBackoffMs(attempt), Math.max(0, deadline - Date.now())), ctx.signal);
     }
   }
 
@@ -462,11 +511,14 @@ Preventative actions: ${f.preventativeActions.join(' | ')}
 
 ${buildTelemetryContext(ctx)}`;
 
+  const deadline = Date.now() + getGeminiTimeoutMs();
   for (let attempt = 0; attempt < 2; attempt++) {
     if (ctx.signal?.aborted) return { text: fallback, source: 'template' };
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 50) break;
     try {
       const startedAt = Date.now();
-      const result = await callGeminiWithTimeout(prompt, systemInstruction, ctx.signal);
+      const result = await callGeminiWithTimeout(prompt, systemInstruction, ctx.signal, false, remainingMs);
       if (result) {
         return {
           text: result,
@@ -478,6 +530,8 @@ ${buildTelemetryContext(ctx)}`;
     } catch (err) {
       if (ctx.signal?.aborted) return { text: fallback, source: 'template' };
       console.warn(`[ai] ${agent} Gemini call failed (attempt ${attempt + 1}): ${safeErrorSummary(err)}`);
+      if (!isRetryableGeminiError(err)) break;
+      await sleepWithAbort(Math.min(jitterBackoffMs(attempt), Math.max(0, deadline - Date.now())), ctx.signal);
     }
   }
 

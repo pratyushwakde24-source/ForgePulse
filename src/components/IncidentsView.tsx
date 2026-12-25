@@ -177,6 +177,8 @@ export function IncidentsView({
   const [detail, setDetail] = useState<IncidentDetail | null>(null);
   const [loadingList, setLoadingList] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'RESOLVED' | 'ACTIVE'>('ALL');
 
@@ -202,17 +204,25 @@ export function IncidentsView({
   useEffect(() => {
     if (!selectedIncidentId) {
       setDetail(null);
+      setDetailError(null);
       return;
     }
     let cancelled = false;
     setLoadingDetail(true);
-    fetch(`/api/incident/${encodeURIComponent(selectedIncidentId)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: IncidentDetail | null) => {
+    setDetailError(null);
+    fetch(`/api/incident/${encodeURIComponent(selectedIncidentId)}`, { credentials: 'same-origin' })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
+      .then((data: IncidentDetail) => {
         if (!cancelled) setDetail(data);
       })
       .catch(() => {
-        if (!cancelled) setDetail(null);
+        if (!cancelled) {
+          setDetail(null);
+          setDetailError('Could not load incident record. Please retry.');
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingDetail(false);
@@ -220,7 +230,42 @@ export function IncidentsView({
     return () => {
       cancelled = true;
     };
-  }, [selectedIncidentId]);
+  }, [selectedIncidentId, refreshTick]);
+
+  // Auto-subscribe via SSE when an incident is resolved (or resolving) and post-mortem is still generating
+  const awaitingPostMortem = Boolean(
+    selectedIncidentId && detail && !detail.postMortem && detail.status === 'RESOLVED',
+  );
+  useEffect(() => {
+    if (!selectedIncidentId || !awaitingPostMortem) return;
+    let cancelled = false;
+    const es = new EventSource(`/api/incident/${encodeURIComponent(selectedIncidentId)}/stream`, {
+      withCredentials: true,
+    });
+    const handleTrace = (event: MessageEvent<string>) => {
+      try {
+        const ev = JSON.parse(event.data) as { eventType?: string };
+        if (ev.eventType === 'postmortem_ready' && !cancelled) {
+          setRefreshTick((t) => t + 1);
+          es.close();
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+    es.addEventListener('trace', handleTrace);
+
+    // Bounded fallback poll in case the SSE event arrived before subscription
+    const fallbackTimer = setTimeout(() => {
+      if (!cancelled) setRefreshTick((t) => t + 1);
+    }, 3500);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(fallbackTimer);
+      es.close();
+    };
+  }, [selectedIncidentId, awaitingPostMortem]);
 
   const filtered = useMemo(
     () =>
@@ -293,10 +338,30 @@ export function IncidentsView({
 
                 {detail.postMortem ? (
                   <MarkdownArticle content={detail.postMortem.markdown} />
+                ) : detail.status === 'RESOLVED' ? (
+                  <div className="space-y-3 py-4">
+                    <div className="flex items-center gap-2.5 text-[13px] font-medium text-cyan-200">
+                      <span className="h-2 w-2 rounded-full bg-cyan-400 fp-blink" />
+                      <span>Generating AI post-mortem report…</span>
+                    </div>
+                    <p className="text-[12px] text-slate-400 max-w-md leading-relaxed">
+                      The Post-Mortem agent is archiving the final timeline and report. This view will update automatically as soon as it is ready.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setRefreshTick((t) => t + 1)}
+                      className="rounded-lg border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.09] px-3 py-1.5 text-[11.5px] font-medium text-slate-200 transition-colors cursor-pointer"
+                    >
+                      Refresh now
+                    </button>
+                  </div>
                 ) : (
                   <p className="text-[12.5px] text-slate-400">
                     Post-mortem will be generated automatically once this incident verifies recovery and resolves.
                   </p>
+                )}
+                {detailError && (
+                  <p className="mt-2 text-[11.5px] text-rose-400">{detailError}</p>
                 )}
               </div>
 
