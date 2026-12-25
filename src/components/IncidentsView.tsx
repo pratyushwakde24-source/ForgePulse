@@ -110,8 +110,16 @@ function MarkdownArticle({ content }: { content: string }) {
           {line.slice(3)}
         </h2>,
       );
-    } else if (line.startsWith('- ') || /^\d+\.\s/.test(line)) {
-      const cleaned = line.replace(/^(-\s+|\d+\.\s+)/, '').replace(/^\[ \]\s*/, '☐ ');
+    } else if (line.startsWith('### ')) {
+      blocks.push(
+        <h3 key={i} className="text-[13px] font-semibold text-slate-200 mt-4 mb-1.5">
+          {line.slice(4)}
+        </h3>,
+      );
+    } else if (/^---+$/.test(line.trim())) {
+      blocks.push(<hr key={i} className="my-4 border-white/[0.08]" />);
+    } else if (line.startsWith('- ') || line.startsWith('* ') || /^\d+\.\s/.test(line)) {
+      const cleaned = line.replace(/^([-*]\s+|\d+\.\s+)/, '').replace(/^\[ \]\s*/, '☐ ');
       blocks.push(
         <div key={i} className="text-[12.5px] text-slate-300 leading-relaxed pl-3 my-1">
           {renderInline(cleaned)}

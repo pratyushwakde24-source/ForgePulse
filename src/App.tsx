@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Volume2, VolumeX } from 'lucide-react';
+import { Lock, LogOut, Volume2, VolumeX, Wifi, WifiOff } from 'lucide-react';
 import type {
   AgentTraceEvent,
   ChaosScenarioId,
@@ -12,10 +12,14 @@ import { alertAudio } from './lib/audio.ts';
 import { formatCurrency, formatDuration } from './lib/format.ts';
 import { AgentDeck, type DeckTab } from './components/AgentDeck.tsx';
 import { ChaosConsole } from './components/ChaosConsole.tsx';
-import { DocsView } from './components/DocsView.tsx';
-import { IncidentsView } from './components/IncidentsView.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { MetricsCharts } from './components/MetricsCharts.tsx';
 import { TopologyCanvas } from './components/TopologyCanvas.tsx';
+
+const DocsView = lazy(() => import('./components/DocsView.tsx').then((m) => ({ default: m.DocsView })));
+const IncidentsView = lazy(() =>
+  import('./components/IncidentsView.tsx').then((m) => ({ default: m.IncidentsView })),
+);
 
 type ViewMode = 'war-room' | 'incidents' | 'docs';
 
@@ -53,6 +57,15 @@ export default function App() {
     null,
   );
   const [utcClock, setUtcClock] = useState(() => new Date().toISOString().slice(11, 19) + ' UTC');
+  const [authState, setAuthState] = useState<{ checked: boolean; required: boolean; authenticated: boolean }>({
+    checked: false,
+    required: false,
+    authenticated: true,
+  });
+  const [loginToken, setLoginToken] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
 
   const lastIncidentStatusRef = useRef<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -71,18 +84,44 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
+  // Check optional server-side session auth status
+  useEffect(() => {
+    fetch('/api/auth/status', { credentials: 'same-origin' })
+      .then((r) => r.json())
+      .then((d: { authRequired?: boolean; authenticated?: boolean }) => {
+        setAuthState({
+          checked: true,
+          required: Boolean(d.authRequired),
+          authenticated: Boolean(d.authenticated ?? !d.authRequired),
+        });
+      })
+      .catch(() => {
+        setAuthState({ checked: true, required: false, authenticated: true });
+      });
+  }, []);
+
+  const canConnect = authState.checked && (!authState.required || authState.authenticated);
+
   // Load scenarios
   useEffect(() => {
-    fetch('/api/scenarios')
+    if (!canConnect) return;
+    fetch('/api/scenarios', { credentials: 'same-origin' })
       .then((r) => r.json())
       .then((d: { scenarios: ScenarioDescriptor[] }) => setScenarios(d.scenarios ?? []))
       .catch(() => {});
-  }, []);
+  }, [canConnect]);
 
   // Subscribe to SSE mesh stream
   useEffect(() => {
-    const es = new EventSource('/api/mesh/stream');
+    if (!canConnect) {
+      setSseConnected(false);
+      return;
+    }
+    const es = new EventSource('/api/mesh/stream', { withCredentials: true });
+    es.onopen = () => setSseConnected(true);
+    es.onerror = () => setSseConnected(false);
     es.addEventListener('mesh', (event: MessageEvent<string>) => {
+      setSseConnected(true);
       try {
         const snap = JSON.parse(event.data) as MeshSnapshot;
         setSnapshot(snap);
@@ -91,11 +130,15 @@ export default function App() {
       }
     });
     return () => es.close();
-  }, []);
+  }, [canConnect]);
 
   // Subscribe to global SSE agent trace stream
   useEffect(() => {
-    const es = new EventSource('/api/agent/stream');
+    if (!canConnect) return;
+    const es = new EventSource('/api/agent/stream', { withCredentials: true });
+    es.addEventListener('reset', () => {
+      setTraces([]);
+    });
     es.addEventListener('trace', (event: MessageEvent<string>) => {
       try {
         const ev = JSON.parse(event.data) as AgentTraceEvent;
@@ -108,7 +151,7 @@ export default function App() {
       }
     });
     return () => es.close();
-  }, []);
+  }, [canConnect]);
 
   // Sound + UX choreography on incident state transitions
   useEffect(() => {
@@ -133,6 +176,41 @@ export default function App() {
       }
     }
   }, [snapshot?.activeIncident?.status, snapshot?.activeIncident?.mttrSeconds, showToast]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ token: loginToken }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setLoginError(data.error || 'Authentication failed.');
+        return;
+      }
+      setLoginToken('');
+      setAuthState({ checked: true, required: true, authenticated: true });
+    } catch {
+      setLoginError('Unable to reach server.');
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } finally {
+      setSnapshot(null);
+      setTraces([]);
+      setAuthState((prev) => ({ ...prev, authenticated: false }));
+    }
+  };
 
   const handleToggleSound = () => {
     setSoundOn((prev) => {
@@ -276,6 +354,19 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-3 shrink-0">
+          {canConnect && (
+            <span
+              className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium ${
+                sseConnected
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-amber-500/35 bg-amber-500/10 text-amber-300'
+              }`}
+              title={sseConnected ? 'SSE telemetry stream connected' : 'Reconnecting to SSE stream'}
+            >
+              {sseConnected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+              <span>{sseConnected ? 'LIVE' : 'RETRY'}</span>
+            </span>
+          )}
           <span className="hidden md:inline font-mono text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
             {utcClock}
           </span>
@@ -292,8 +383,58 @@ export default function App() {
             {soundOn ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
             <span>{soundOn ? 'Audio on' : 'Muted'}</span>
           </button>
+          {authState.required && authState.authenticated && (
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] px-2 py-1 text-[11px] text-slate-300 transition-colors cursor-pointer"
+              title="Sign out"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </header>
+
+      {authState.checked && authState.required && !authState.authenticated ? (
+        <main className="flex flex-1 items-center justify-center p-6">
+          <form
+            onSubmit={(e) => void handleLogin(e)}
+            className="w-full max-w-sm rounded-xl border border-white/[0.09] bg-[#0E1016] p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-500/35 bg-cyan-500/10">
+                <Lock className="h-4 w-4 text-cyan-300" />
+              </div>
+              <div>
+                <h1 className="text-[15px] font-semibold text-white">Operator Sign-In</h1>
+                <p className="text-[11.5px] text-slate-400">
+                  Enter your ForgePulse control token to start a session.
+                </p>
+              </div>
+            </div>
+            <input
+              type="password"
+              value={loginToken}
+              onChange={(e) => setLoginToken(e.target.value)}
+              placeholder="Control token"
+              autoComplete="current-password"
+              className="w-full rounded-lg border border-white/[0.1] bg-[#090B10] px-3 py-2 font-mono text-[12.5px] text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400/70"
+            />
+            {loginError && (
+              <p className="text-[11.5px] text-rose-400">{loginError}</p>
+            )}
+            <button
+              type="submit"
+              disabled={loginBusy || !loginToken.trim()}
+              className="w-full rounded-lg bg-[#22D3EE] hover:bg-[#38E2FC] disabled:opacity-50 px-4 py-2 text-[12.5px] font-semibold text-[#061318] transition-colors cursor-pointer"
+            >
+              {loginBusy ? 'Verifying…' : 'Sign in'}
+            </button>
+          </form>
+        </main>
+      ) : (
+        <>
 
       {/* Main Content */}
       {view === 'war-room' && (
@@ -381,23 +522,27 @@ export default function App() {
             <>
               <div className="grid flex-1 min-h-[400px] grid-cols-1 lg:grid-cols-12 gap-3 lg:overflow-hidden">
                 <div className="lg:col-span-7 min-h-[380px] lg:min-h-0 h-full">
-                  <TopologyCanvas
-                    snapshot={snapshot}
-                    selectedService={selectedService}
-                    onSelectService={handleSelectService}
-                  />
+                  <ErrorBoundary label="Mesh topology">
+                    <TopologyCanvas
+                      snapshot={snapshot}
+                      selectedService={selectedService}
+                      onSelectService={handleSelectService}
+                    />
+                  </ErrorBoundary>
                 </div>
                 <div className="lg:col-span-5 min-h-[380px] lg:min-h-0 h-full overflow-hidden">
-                  <AgentDeck
-                    snapshot={snapshot}
-                    traces={traces}
-                    activeTab={activeTab}
-                    onChangeTab={setActiveTab}
-                    selectedService={selectedService}
-                    onDecision={handleDecision}
-                    decisionBusy={busy}
-                    onOpenIncident={handleOpenIncident}
-                  />
+                  <ErrorBoundary label="Agent deck">
+                    <AgentDeck
+                      snapshot={snapshot}
+                      traces={traces}
+                      activeTab={activeTab}
+                      onChangeTab={setActiveTab}
+                      selectedService={selectedService}
+                      onDecision={handleDecision}
+                      decisionBusy={busy}
+                      onOpenIncident={handleOpenIncident}
+                    />
+                  </ErrorBoundary>
                 </div>
               </div>
 
@@ -413,7 +558,9 @@ export default function App() {
                   />
                 </div>
                 <div className="lg:col-span-7 min-h-[180px] lg:min-h-0 h-full">
-                  <MetricsCharts history={snapshot.history} markers={snapshot.markers} />
+                  <ErrorBoundary label="Metrics charts">
+                    <MetricsCharts history={snapshot.history} markers={snapshot.markers} />
+                  </ErrorBoundary>
                 </div>
               </div>
             </>
@@ -427,17 +574,39 @@ export default function App() {
 
       {view === 'incidents' && (
         <main className="flex-1 overflow-hidden">
-          <IncidentsView
-            selectedIncidentId={selectedIncidentId}
-            onSelectIncident={setSelectedIncidentId}
-          />
+          <ErrorBoundary label="Incidents view">
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center text-[13px] text-slate-400">
+                  Loading incident history…
+                </div>
+              }
+            >
+              <IncidentsView
+                selectedIncidentId={selectedIncidentId}
+                onSelectIncident={setSelectedIncidentId}
+              />
+            </Suspense>
+          </ErrorBoundary>
         </main>
       )}
 
       {view === 'docs' && (
         <main className="flex-1 overflow-hidden">
-          <DocsView scenarios={scenarios} />
+          <ErrorBoundary label="Documentation view">
+            <Suspense
+              fallback={
+                <div className="flex h-full items-center justify-center text-[13px] text-slate-400">
+                  Loading architecture docs…
+                </div>
+              }
+            >
+              <DocsView scenarios={scenarios} />
+            </Suspense>
+          </ErrorBoundary>
         </main>
+      )}
+        </>
       )}
 
       {/* Subtle Floating Toast */}

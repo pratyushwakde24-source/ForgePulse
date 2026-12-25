@@ -291,6 +291,59 @@ export function AgentDeck({
         {/* --- SWARM OPS FEED --- */}
         {activeTab === 'swarm' && (
           <div className="fp-scroll h-full overflow-y-auto p-3 space-y-2.5">
+            {/* Compact 5-Agent Operations Status Strip */}
+            <div className="grid grid-cols-5 gap-1.5 pb-2 border-b border-white/[0.06]">
+              {(['observer', 'diagnostician', 'remediation', 'commander', 'postmortem'] as AgentName[]).map(
+                (agentKey) => {
+                  const meta = AGENT_META[agentKey];
+                  const Icon = meta.icon;
+                  const agentTraces = traces.filter((t) => t.agent === agentKey);
+                  const latest = agentTraces[agentTraces.length - 1];
+                  const isGemini = latest?.source === 'gemini';
+                  const isWaiting =
+                    agentKey === 'commander' && activeInc?.status === 'AWAITING_APPROVAL';
+                  const isDone = Boolean(latest && !isWaiting);
+                  return (
+                    <div
+                      key={agentKey}
+                      className={`rounded-lg border px-1.5 py-1.5 text-center transition-colors ${
+                        isWaiting
+                          ? 'border-cyan-500/45 bg-cyan-500/[0.09]'
+                          : isDone
+                            ? 'border-white/[0.09] bg-[#131722]'
+                            : 'border-white/[0.05] bg-[#10121A]'
+                      }`}
+                      title={latest ? `${meta.label}: ${latest.statusVerb} (${latest.source}${latest.model ? ` · ${latest.model}` : ''}${typeof latest.durationMs === 'number' ? ` · ${latest.durationMs}ms` : ''})` : `${meta.label}: standing by`}
+                    >
+                      <div className="flex items-center justify-center gap-1">
+                        <Icon className={`h-3 w-3 shrink-0 ${latest ? meta.color : 'text-slate-600'}`} />
+                        <span className={`text-[9.5px] font-semibold truncate ${latest ? 'text-slate-100' : 'text-slate-500'}`}>
+                          {meta.label === 'Post-Mortem' ? 'Post-M' : meta.label.slice(0, 6)}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono text-[8px] tracking-tight uppercase">
+                        {isWaiting ? (
+                          <span className="text-cyan-300">GATE</span>
+                        ) : latest ? (
+                          <span className={isGemini ? 'text-violet-300' : 'text-slate-400'}>
+                            {isGemini
+                              ? typeof latest.durationMs === 'number'
+                                ? `AI ${latest.durationMs}ms`
+                                : 'LIVE AI'
+                              : agentKey === 'observer'
+                                ? 'DET'
+                                : 'FALLBK'}
+                          </span>
+                        ) : (
+                          <span className="text-slate-600">IDLE</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                },
+              )}
+            </div>
+
             {traces.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center text-center px-6 py-10">
                 <Bot className="h-8 w-8 text-slate-600 mb-3" />
@@ -345,9 +398,29 @@ export function AgentDeck({
                       </p>
 
                       <div className="mt-1.5 flex items-center justify-between gap-2">
-                        <span className="font-mono text-[9.5px] text-slate-500">
-                          source: {ev.source}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[9.5px]">
+                          <span
+                            className={`rounded px-1.5 py-0.5 ${
+                              ev.source === 'gemini'
+                                ? 'bg-violet-500/15 text-violet-200 border border-violet-500/30'
+                                : ev.agent === 'observer'
+                                  ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/20'
+                                  : 'bg-white/[0.05] text-slate-400 border border-white/[0.07]'
+                            }`}
+                          >
+                            {ev.source === 'gemini'
+                              ? 'LIVE GEMINI'
+                              : ev.agent === 'observer'
+                                ? 'DETERMINISTIC ENGINE'
+                                : 'TEMPLATE FALLBACK'}
+                          </span>
+                          {ev.model && (
+                            <span className="text-slate-500">{ev.model}</span>
+                          )}
+                          {typeof ev.durationMs === 'number' && (
+                            <span className="text-cyan-300/80 tabular-nums">{ev.durationMs}ms</span>
+                          )}
+                        </div>
                         {hasDetail && (
                           <button
                             type="button"

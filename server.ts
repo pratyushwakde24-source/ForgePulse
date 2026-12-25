@@ -6,6 +6,18 @@ import { z } from 'zod';
 import type { AgentTraceEvent, ChaosScenarioId } from './src/shared/types.ts';
 import { AgentSwarmOrchestrator } from './src/server/agents/swarm.ts';
 import { getAiMode } from './src/server/ai.ts';
+import {
+  clearSessionCookie,
+  createRateLimiter,
+  formatSessionCookie,
+  parseCookies,
+  requireControlAuth,
+  sanitizeDownloadFilename,
+  securityHeaders,
+  SESSION_COOKIE_NAME,
+  SessionStore,
+  verifyTokenConstantTime,
+} from './src/server/security.ts';
 import { MeshSimulationEngine } from './src/server/sim/engine.ts';
 import { SCENARIO_LIST } from './src/server/sim/fixtures.ts';
 import { store } from './src/server/store.ts';
@@ -56,11 +68,24 @@ const tickTimer = setInterval(() => {
   }
 }, TICK_INTERVAL_MS);
 
-process.on('SIGTERM', () => {
+function broadcastMesh(snap: unknown): void {
+  for (const client of meshClients) {
+    try {
+      writeSse(client, 'mesh', snap);
+    } catch {
+      meshClients.delete(client);
+    }
+  }
+}
+
+function shutdown(): void {
   clearInterval(tickTimer);
   swarm.cancelAll();
   process.exit(0);
-});
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
 
 const ChaosSchema = z.object({
   scenarioId: z.enum(['cache-stampede', 'n-plus-one', 'retry-storm', 'poison-message']),
@@ -70,11 +95,92 @@ const DecisionSchema = z.object({
   action: z.enum(['approve', 'reject', 'rollback']),
 });
 
+const LoginSchema = z.object({
+  token: z.string().min(1).max(256),
+});
+
+function isHttpsRequest(req: Request): boolean {
+  const proto = req.headers['x-forwarded-proto'];
+  return req.secure || (typeof proto === 'string' && proto.split(',')[0].trim() === 'https');
+}
+
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json());
+  // Trust Render / reverse-proxy headers for accurate client IP rate limiting and Secure cookies
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(securityHeaders);
+  app.use(express.json({ limit: '64kb' }));
+
+  const sessionStore = new SessionStore();
+  const controlAuth = requireControlAuth(undefined, sessionStore);
+  const controlRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
+  const authRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: 15 });
+
+  // Block accidental static exposure of local data/env files
+  app.use((req: Request, res: Response, next) => {
+    const p = req.path.toLowerCase();
+    if (p.startsWith('/data') || p.includes('/.env') || p.endsWith('forgepulse-db.json')) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    next();
+  });
+
+  // --- Auth Routes (demo-safe opaque server-side sessions) ---
+  app.get('/api/auth/status', (req: Request, res: Response) => {
+    const expected = process.env.CONTROL_API_TOKEN?.trim();
+    const authRequired = Boolean(expected);
+    if (!authRequired) {
+      res.json({ authRequired: false, authenticated: true });
+      return;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const hasSession = sessionStore.verify(cookies[SESSION_COOKIE_NAME]);
+    res.json({ authRequired: true, authenticated: hasSession });
+  });
+
+  app.post('/api/auth/login', authRateLimit, (req: Request, res: Response) => {
+    const expected = process.env.CONTROL_API_TOKEN?.trim();
+    if (!expected) {
+      res.json({ ok: true, authRequired: false, authenticated: true });
+      return;
+    }
+    const parsed = LoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Token is required.' });
+      return;
+    }
+    if (!verifyTokenConstantTime(expected, parsed.data.token.trim())) {
+      res.status(403).json({ error: 'Invalid operator token.' });
+      return;
+    }
+    const sessionId = sessionStore.create();
+    res.setHeader('Set-Cookie', formatSessionCookie(sessionId, { secure: isHttpsRequest(req) }));
+    res.json({ ok: true, authRequired: true, authenticated: true });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const cookies = parseCookies(req.headers.cookie);
+    sessionStore.delete(cookies[SESSION_COOKIE_NAME]);
+    res.setHeader('Set-Cookie', clearSessionCookie(isHttpsRequest(req)));
+    res.json({ ok: true });
+  });
 
   // --- API Routes ---
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const snap = engine.snapshot();
+    res.json({
+      status: 'ok',
+      aiMode: getAiMode(),
+      authEnabled: Boolean(process.env.CONTROL_API_TOKEN?.trim()),
+      tick: snap.tick,
+      services: snap.services.filter((s) => s.type !== 'edge').length,
+      activeIncident: snap.activeIncident ? snap.activeIncident.id : null,
+      uptimeSec: Math.round(process.uptime()),
+    });
+  });
+
   app.get('/api/scenarios', (_req: Request, res: Response) => {
     res.json({ scenarios: SCENARIO_LIST, aiMode: getAiMode() });
   });
@@ -83,7 +189,7 @@ async function startServer(): Promise<void> {
     res.json(engine.snapshot());
   });
 
-  app.get('/api/mesh/stream', (req: Request, res: Response) => {
+  app.get('/api/mesh/stream', controlAuth, (req: Request, res: Response) => {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
@@ -108,7 +214,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.get('/api/agent/stream', (req: Request, res: Response) => {
+  app.get('/api/agent/stream', controlAuth, (req: Request, res: Response) => {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
@@ -139,7 +245,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/chaos', (req: Request, res: Response) => {
+  app.post('/api/chaos', controlRateLimit, controlAuth, (req: Request, res: Response) => {
     const parsed = ChaosSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid scenarioId.', details: parsed.error.flatten() });
@@ -160,23 +266,26 @@ async function startServer(): Promise<void> {
     engine.setCanary(null);
     const result = engine.injectChaos(parsed.data.scenarioId as ChaosScenarioId);
     const snap = engine.snapshot();
-    for (const client of meshClients) {
-      writeSse(client, 'mesh', snap);
-    }
+    broadcastMesh(snap);
     res.json({ ...result, snapshot: snap });
   });
 
-  app.post('/api/chaos/clear', (_req: Request, res: Response) => {
+  app.post('/api/chaos/clear', controlRateLimit, controlAuth, (_req: Request, res: Response) => {
     swarm.cancelAll();
     engine.clearChaos();
     const snap = engine.snapshot();
-    for (const client of meshClients) {
-      writeSse(client, 'mesh', snap);
+    broadcastMesh(snap);
+    for (const client of globalAgentClients) {
+      try {
+        writeSse(client, 'reset', { ts: new Date().toISOString() });
+      } catch {
+        globalAgentClients.delete(client);
+      }
     }
     res.json({ ok: true, snapshot: snap });
   });
 
-  app.post('/api/incident/:id/decision', (req: Request, res: Response) => {
+  app.post('/api/incident/:id/decision', controlRateLimit, controlAuth, (req: Request, res: Response) => {
     const parsed = DecisionSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid action. Expected approve, reject, or rollback.' });
@@ -189,13 +298,11 @@ async function startServer(): Promise<void> {
       return;
     }
     const snap = engine.snapshot();
-    for (const client of meshClients) {
-      writeSse(client, 'mesh', snap);
-    }
+    broadcastMesh(snap);
     res.json({ ok: true, incident: result.incident, snapshot: snap });
   });
 
-  app.get('/api/incident/:id/stream', (req: Request, res: Response) => {
+  app.get('/api/incident/:id/stream', controlAuth, (req: Request, res: Response) => {
     const id = String(req.params.id);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -218,7 +325,16 @@ async function startServer(): Promise<void> {
       }
     });
 
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+      }
+    }, 15000);
+
     req.on('close', () => {
+      clearInterval(heartbeat);
       unsub();
     });
   });
@@ -245,7 +361,7 @@ async function startServer(): Promise<void> {
     }
     if (req.query.format === 'md') {
       res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${id}-postmortem.md"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${sanitizeDownloadFilename(id)}"`);
       res.send(pm.markdown);
       return;
     }

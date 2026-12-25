@@ -210,6 +210,8 @@ export interface AgentTraceEvent {
   message: string;
   detail?: Record<string, unknown>;
   source: NarrationSource;
+  model?: string;
+  durationMs?: number;
   ts: string;
 }
 

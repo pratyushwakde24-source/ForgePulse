@@ -6,7 +6,8 @@ import type {
   PostMortemRecord,
   RootCause,
 } from '../../shared/types.ts';
-import { getAiMode, narrate } from '../ai.ts';
+import { adviseRemediation, analyzeRootCause, getAiMode, narrate } from '../ai.ts';
+import { validatePatchProposal } from '../safety.ts';
 import { MeshSimulationEngine } from '../sim/engine.ts';
 import { SCENARIO_FIXTURES } from '../sim/fixtures.ts';
 import { store } from '../store.ts';
@@ -23,8 +24,10 @@ export class AgentSwarmOrchestrator {
   private traceSeq = 0;
   private incSeq = 0;
   private timers: Set<ReturnType<typeof setTimeout>> = new Set();
+  private abortController: AbortController = new AbortController();
   private verifyingTicksGreen = 0;
   private incidentStartedTick = 0;
+  private affectedServicesSet: Set<IncidentSummary['affectedService']> = new Set();
   private fastMode: boolean;
 
   constructor(engine: MeshSimulationEngine, options?: { fastMode?: boolean }) {
@@ -48,9 +51,12 @@ export class AgentSwarmOrchestrator {
 
   cancelAll(): void {
     this.runId += 1;
+    this.abortController.abort(new Error('Incident workflow cancelled'));
+    this.abortController = new AbortController();
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
     this.verifyingTicksGreen = 0;
+    this.affectedServicesSet.clear();
   }
 
   subscribe(incidentId: string, listener: EventListener): () => void {
@@ -78,6 +84,7 @@ export class AgentSwarmOrchestrator {
     message: string,
     source: AgentTraceEvent['source'],
     detail?: Record<string, unknown>,
+    meta?: { model?: string; durationMs?: number },
   ): AgentTraceEvent {
     this.traceSeq += 1;
     const ev: AgentTraceEvent = {
@@ -89,6 +96,8 @@ export class AgentSwarmOrchestrator {
       message,
       ...(detail ? { detail } : {}),
       source,
+      ...(meta?.model ? { model: meta.model } : {}),
+      ...(typeof meta?.durationMs === 'number' ? { durationMs: meta.durationMs } : {}),
       ts: new Date().toISOString(),
     };
     store.appendTrace(ev);
@@ -106,7 +115,17 @@ export class AgentSwarmOrchestrator {
    */
   onTick(): void {
     const activeScenario = this.engine.getActiveScenarioId();
-    const current = this.engine.snapshot().activeIncident;
+    const snap = this.engine.snapshot();
+    const current = snap.activeIncident;
+
+    // Track every service that degrades while an incident is active
+    if (current && current.status !== 'RESOLVED') {
+      for (const s of snap.services) {
+        if (s.type !== 'edge' && (s.status === 'DEGRADED' || s.status === 'CRITICAL')) {
+          this.affectedServicesSet.add(s.id);
+        }
+      }
+    }
 
     // 1. Observer Agent: detect anomaly once per incident
     if (activeScenario && !current) {
@@ -115,9 +134,7 @@ export class AgentSwarmOrchestrator {
       const targetZ = zMap[fixture.descriptor.targetService];
       const gwZ = zMap['api-gateway'];
       const peakZ = Math.max(targetZ.p99Z, targetZ.errZ, gwZ.p99Z, gwZ.errZ);
-      const targetSvc = this.engine
-        .snapshot()
-        .services.find((s) => s.id === fixture.descriptor.targetService);
+      const targetSvc = snap.services.find((s) => s.id === fixture.descriptor.targetService);
 
       if (
         peakZ >= 3.0 ||
@@ -166,6 +183,7 @@ export class AgentSwarmOrchestrator {
     const incidentId = `inc-${scenarioId}-${Date.now().toString(36).slice(-4)}-${this.incSeq}`;
     this.incidentStartedTick = this.engine.getTick();
     this.verifyingTicksGreen = 0;
+    this.affectedServicesSet = new Set([fixture.descriptor.targetService]);
 
     const roundedZ = Number(zScore.toFixed(1));
     const incident: IncidentSummary = {
@@ -252,22 +270,34 @@ export class AgentSwarmOrchestrator {
       );
     });
 
-    // Root cause published
+    // Root cause published (structured Gemini analysis with deterministic fallback)
     this.schedule(token, 4900, async () => {
-      const narration = await narrate('diagnostician', { scenarioId, incident, zScore: roundedZ });
+      const liveSnap = this.engine.snapshot();
+      const diagnosis = await analyzeRootCause({
+        scenarioId,
+        incident,
+        zScore: roundedZ,
+        services: liveSnap.services,
+        recentLogs: liveSnap.recentLogs,
+        signal: this.abortController.signal,
+      });
+      if (token !== this.runId) return;
+
       const rootCause: RootCause = {
-        service: fixture.descriptor.targetService,
+        service: diagnosis.suspectedService,
         cause: fixture.descriptor.symptom,
-        summary: narration.text,
+        summary: diagnosis.summary,
         file: fixture.descriptor.guiltyFile,
         commitSha: fixture.descriptor.commitSha,
-        confidence: 95,
-        evidence: fixture.evidenceTemplates.map((e) => ({
-          ...e,
-          timestamp: new Date().toISOString(),
-        })),
-        reasoningSteps: fixture.reasoningSteps,
-        narrationSource: narration.source,
+        confidence: Math.round(diagnosis.confidence),
+        evidence: [
+          ...fixture.evidenceTemplates.map((e) => ({
+            ...e,
+            timestamp: new Date().toISOString(),
+          })),
+        ],
+        reasoningSteps: diagnosis.reasoningSteps,
+        narrationSource: diagnosis.source,
       };
       incident.rootCause = rootCause;
       incident.status = 'REMEDIATING';
@@ -279,19 +309,21 @@ export class AgentSwarmOrchestrator {
         'diagnostician',
         'root_cause',
         'Root cause isolated',
-        narration.text,
-        narration.source,
+        diagnosis.summary,
+        diagnosis.source,
         {
           service: rootCause.service,
           commitSha: rootCause.commitSha,
           file: rootCause.file,
           confidence: rootCause.confidence,
+          recommendedCheck: diagnosis.recommendedCheck,
           evidence: rootCause.evidence,
           reasoningSteps: rootCause.reasoningSteps,
         },
+        { model: diagnosis.model, durationMs: diagnosis.durationMs },
       );
 
-      // Start Agent 3: Remediation + canary sandbox
+      // Start Agent 3: Remediation + validation + canary sandbox
       this.prepareRemediation(token, incident, 'primary');
     });
   }
@@ -346,14 +378,43 @@ export class AgentSwarmOrchestrator {
     });
 
     this.schedule(token, 2600, async () => {
-      const narration = await narrate('remediation', {
+      const validation = validatePatchProposal(patch);
+      if (!validation.ok) {
+        incident.status = 'ESCALATED';
+        this.engine.setActiveIncident(incident);
+        this.engine.setCanary(null);
+        store.upsertIncident(incident);
+        this.emit(
+          incident.id,
+          'remediation',
+          'error',
+          'Patch validation failed',
+          `Blocked unvalidated patch "${patch.title}": ${validation.errors.join(' | ')}`,
+          'template',
+          { errors: validation.errors, checks: validation.checks },
+        );
+        return;
+      }
+
+      const liveSnap = this.engine.snapshot();
+      const advice = await adviseRemediation({
         scenarioId: incident.scenarioId,
         incident,
         patchTitle: patch.title,
+        patchFile: patch.file,
+        patchDiff: patch.unifiedDiff,
+        services: liveSnap.services,
+        recentLogs: liveSnap.recentLogs,
+        signal: this.abortController.signal,
       });
+      if (token !== this.runId) return;
+
       incident.remediation = {
         id: `rem-${Date.now().toString(36)}`,
-        patch,
+        patch: {
+          ...patch,
+          sandboxChecks: [...validation.checks, ...patch.sandboxChecks].slice(0, 8),
+        },
         decision: 'PENDING',
         decidedAt: null,
       };
@@ -374,17 +435,20 @@ export class AgentSwarmOrchestrator {
         incident.id,
         'remediation',
         'patch_ready',
-        'Sandbox checks passed',
-        narration.text,
-        narration.source,
+        'Safety & sandbox checks passed',
+        advice.rationale,
+        advice.source,
         {
           patchId: patch.id,
           title: patch.title,
           riskScore: patch.riskScore,
+          risksAndSideEffects: advice.risksAndSideEffects,
+          verificationPlan: advice.verificationPlan,
           file: patch.file,
           additions: patch.additions,
           deletions: patch.deletions,
         },
+        { model: advice.model, durationMs: advice.durationMs },
       );
 
       // Agent 4: Commander Gate pauses the swarm for human decision
@@ -392,7 +456,12 @@ export class AgentSwarmOrchestrator {
         scenarioId: incident.scenarioId,
         incident,
         patchTitle: patch.title,
+        services: liveSnap.services,
+        recentLogs: liveSnap.recentLogs,
+        signal: this.abortController.signal,
       });
+      if (token !== this.runId) return;
+
       this.emit(
         incident.id,
         'commander',
@@ -406,6 +475,7 @@ export class AgentSwarmOrchestrator {
           file: patch.file,
           strategy,
         },
+        { model: gateNarration.model, durationMs: gateNarration.durationMs },
       );
     });
   }
@@ -577,9 +647,14 @@ export class AgentSwarmOrchestrator {
   private async finalizeResolution(incident: IncidentSummary): Promise<void> {
     if (incident.status === 'RESOLVED') return;
 
+    const token = this.runId;
     const elapsedSec = Math.max(
-      18,
-      Math.round((this.engine.getTick() - this.incidentStartedTick) * 1.4),
+      1,
+      Math.round((Date.now() - Date.parse(incident.startedAt)) / 1000) ||
+        Math.round((this.engine.getTick() - this.incidentStartedTick) * 0.5),
+    );
+    const affectedServices = Array.from(
+      new Set([incident.affectedService, ...this.affectedServicesSet]),
     );
     const revenueAtRiskUsd = Math.max(
       2400,
@@ -611,7 +686,9 @@ export class AgentSwarmOrchestrator {
       mttrSeconds: elapsedSec,
       revenueAtRiskUsd,
       timelineRows,
+      signal: this.abortController.signal,
     });
+    if (token !== this.runId) return;
 
     const pmRecord: PostMortemRecord = {
       id: `pm-${incident.id}`,
@@ -622,7 +699,7 @@ export class AgentSwarmOrchestrator {
       summary: {
         revenueAtRiskUsd,
         mttrSeconds: elapsedSec,
-        affectedServices: [incident.affectedService, 'api-gateway'],
+        affectedServices,
       },
     };
     store.savePostMortem(pmRecord);
@@ -636,7 +713,8 @@ export class AgentSwarmOrchestrator {
       'Post-mortem ready',
       `Incident resolved — MTTR ${m}m ${String(s).padStart(2, '0')}s — Post-mortem archived and ready for Markdown export.`,
       pmNarration.source,
-      { mttrSeconds: elapsedSec, revenueAtRiskUsd },
+      { mttrSeconds: elapsedSec, revenueAtRiskUsd, affectedServices },
+      { model: pmNarration.model, durationMs: pmNarration.durationMs },
     );
   }
 }

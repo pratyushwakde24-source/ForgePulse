@@ -1,0 +1,37 @@
+# Render Blueprint for ForgePulse (single Node.js web service serving Vite dist/ + Express API + SSE)
+# Documentation: https://render.com/docs/blueprint-spec
+# NOTE: On the free plan, local filesystem storage (data/forgepulse-db.json) is EPHEMERAL and resets on
+# redeploy/restart (automatically re-seeded with inc-seed-cache-001). For persistent incident archives,
+# upgrade to a paid Starter plan ($7/mo+) and attach a persistent disk at /opt/render/project/src/data.
+
+services:
+  - type: web
+    name: forgepulse
+    runtime: node
+    plan: free
+    region: oregon
+    branch: main
+    buildCommand: npm ci && npm run build
+    startCommand: node server.ts
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.14.0
+      - key: GEMINI_MODEL
+        value: gemini-3.1-flash-lite
+      - key: GEMINI_TIMEOUT_MS
+        value: "15000"
+      # Set privately in the Render Dashboard (NEVER commit actual secrets)
+      - key: GEMINI_API_KEY
+        sync: false
+      # Optional: set a strong random operator token to enable HttpOnly session auth
+      - key: CONTROL_API_TOKEN
+        sync: false
+    # Uncomment on a paid plan (Starter+) for persistent incident JSON archives:
+    # disk:
+    #   name: forgepulse-data
+    #   mountPath: /opt/render/project/src/data
+    #   sizeGB: 1
